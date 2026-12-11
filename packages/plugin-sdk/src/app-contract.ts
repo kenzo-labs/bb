@@ -1584,6 +1584,14 @@ export interface PluginSidebarThread {
     workspaceDisplayKind: EnvironmentWorkspaceDisplayKind | null;
   } | null;
   /**
+   * The environments the thread works in apart from `environment`, because
+   * it made them or because they were attached to it: ready ones first, then
+   * the newest first. A thread whose agent runs on the bb server has no
+   * `environment` and works in these. Empty when it has none. The same list
+   * as {@link ExperimentalThread}'s `workEnvironmentIds`.
+   */
+  experimental_workEnvironmentIds: readonly string[];
+  /**
    * The machine this thread's work runs on, with the name resolved for you.
    * Null when the thread has no environment yet, or when its host is not in
    * the known-hosts list. Useful where a thread has no branch to show — a
@@ -1640,6 +1648,13 @@ export interface PluginSidebarSection {
 }
 
 export interface PluginSidebarThreadsState {
+  /** The bounded active list, when explicitly requested by the caller. */
+  experimental_page?: {
+    hasNextPage: boolean;
+    isFetchingNextPage: boolean;
+    isFetchNextPageError: boolean;
+    fetchNextPage(): Promise<void>;
+  };
   /** Null when archived threads were not requested. */
   experimental_archived: {
     status: "loading" | "ready" | "error";
@@ -1756,8 +1771,8 @@ export type ExperimentalSaveFileOutcome = "started" | "failed";
 /**
  * The `threads` area of {@link PluginBrowserBbSdk}: bb's public thread API
  * with the calling plugin's identity filled in. `spawn` and `fork` stamp
- * `origin: "plugin"` and `originPluginId` unless the call names another
- * origin, and the plugin-metadata calls default `pluginId`. The same
+ * `origin: "plugin"` and this plugin's `originPluginId` unless the call names
+ * another origin, and the plugin-metadata calls default `pluginId`. The same
  * narrowing the backend `bb.sdk` applies.
  */
 export type PluginBoundThreadsArea = Omit<
@@ -2084,8 +2099,8 @@ export interface ExperimentalThreadInfoProps {
 /**
  * A thread as {@link PluginSdkApp.experimental_useThread} reports it: the
  * fields `useSdk().threads.get` returns, without `activeBackgroundAgentCount`,
- * `canRestoreEnvironment`, `canEditMessages`, `canSpawnChild` and
- * `queuedMessageCount`, which only that request computes. Read those from
+ * `canRestoreEnvironment`, `canEditMessages`, `canSpawnChild`, `failedTurn`
+ * and `queuedMessageCount`, which only that request computes. Read those from
  * `threads.get` when you need them. `runtime.failure` is `"provisioning"`
  * while the thread is in `error` because setting up its environment failed,
  * and null otherwise; the thread's next status change clears it.
@@ -3253,9 +3268,10 @@ export interface ExperimentalSidebarNavigationRegistration {
 }
 
 /**
- * Register this plugin as a viewer/editor for file extensions. Exclusive per
- * extension (see "Exclusive slots" in the Plugin Guide); the user's picks are
- * `fileOpener.byExtension`, which can also choose BB's preview
+ * Register this plugin as a viewer/editor for file extensions and file names.
+ * Exclusive per extension and per file name (see "Exclusive slots" in the
+ * Plugin Guide); the user's picks are `fileOpener.byExtension` and
+ * `fileOpener.byFilename`, which can also choose BB's preview
  * (`__builtin__`). The file tab's "Open with" menu can override that
  * choice for one open, and so can the plugin by passing the opener's id as
  * `experimental_openFilePreview`'s `opener`. A plugin can also use its own
@@ -3275,6 +3291,17 @@ export interface PluginFileOpenerRegistration {
    * only when the plugin names it in `experimental_openFilePreview`.
    */
   extensions: readonly string[];
+  /**
+   * File names this opener handles regardless of extension: whole names such
+   * as `Dockerfile` or `.env`, or patterns where `*` stands for any run of
+   * characters, such as `.env.*`. Matched case-insensitively against the
+   * file's name, before `extensions`: a file whose name some opener claims is
+   * routed by name only, to the openers of the most specific matching entry
+   * (see `experimental_matchFileName`). No `/` or `\`, and not only `*`.
+   *
+   * @experimental Audit before relying on this as a stable contract.
+   */
+  experimental_filenames?: readonly string[];
   component: ComponentType<PluginFileOpenerProps>;
 }
 
@@ -3539,6 +3566,12 @@ export interface ExperimentalComposerHistory {
 
 export type ExperimentalVoiceDelivery = "insert" | "send";
 
+/** Live microphone loudness for a voice recording. */
+export interface ExperimentalVoiceLevels {
+  /** The current RMS amplitude of the recorded audio from 0 to 1, or `null` while no audio is flowing. */
+  read(): number | null;
+}
+
 /** A voice recording whose transcription failed, kept for retry. */
 export interface ExperimentalFailedVoiceRecording {
   id: string;
@@ -3559,7 +3592,7 @@ export interface ExperimentalComposerVoice {
   isSupported: boolean;
   /** Why voice input is unavailable, as a message safe to show; read it only while `isSupported` is false. */
   unsupportedMessage: string;
-  stream: MediaStream | null;
+  levels: ExperimentalVoiceLevels | null;
   failedRecordings: readonly ExperimentalFailedVoiceRecording[];
   start(): void | Promise<void>;
   stop(): void;
@@ -3911,7 +3944,7 @@ export interface ExperimentalVoiceRecordingBarProps {
   isCompact: boolean;
   state: "recording" | "transcribing";
   delivery: ExperimentalVoiceDelivery;
-  stream: MediaStream | null;
+  levels: ExperimentalVoiceLevels | null;
   microphoneWarning: string | null;
   submitIcon: BbIconName;
   onConfirm(): void;
@@ -3972,6 +4005,21 @@ export interface ExperimentalPromptMentionClipboardPill {
 export interface ExperimentalPromptMentionIconProps {
   mention: ExperimentalComposerMentionTarget;
   className?: string;
+}
+
+/**
+ * Props of `experimental_WideBlock`: lets a block in assistant message
+ * Markdown grow past the text column, the way bb's wide tables do.
+ */
+export interface ExperimentalWideBlockProps {
+  /**
+   * `"fill"` takes the full width available, for frames and charts with no
+   * natural width. `"content"` sizes to the child and centers it, like a wide
+   * table.
+   */
+  fit: "content" | "fill";
+  className?: string;
+  children: ReactNode;
 }
 
 /** Props of `experimental_PluginIcon`: a plugin's branding icon. */
@@ -4605,6 +4653,12 @@ export interface PluginTimelineRendererRow {
   kind: string;
   /** The tool name for a `"tool"` row; null for an extension row. */
   toolName: string | null;
+  /**
+   * The call id of a `"tool"` row; null for an extension or form row. For a
+   * call to one of this plugin's agent tools it equals the `callId` the
+   * tool's `execute` received.
+   */
+  callId: string | null;
   status: PluginTimelineRowStatus;
   startedAt: number;
   completedAt: number | null;
@@ -4638,7 +4692,8 @@ export interface PluginTimelineRendererProps {
  * Render the expanded body of the timeline rows this plugin owns: its own
  * extension item kinds (`"<pluginId>/<name>"`, where `<pluginId>` is this
  * plugin), and `"tool"` for the generic tool items of the providers this
- * plugin registered. Core kinds (message, command, fileChange, fileRead,
+ * plugin registered. A `"tool"` registration with `ownsTool` renders the
+ * rows of this plugin's own agent tools instead, in any provider's thread. Core kinds (message, command, fileChange, fileRead,
  * search, delegation, planSteps, …) always use the core renderers and are
  * customized through the bridge's presentation alone.
  *
@@ -4654,6 +4709,17 @@ export interface PluginTimelineRendererRegistration {
    * `"tool"` for the generic tool items of this plugin's providers.
    */
   kind: string;
+  /**
+   * Only with `kind: "tool"`. Makes this registration render the rows of
+   * the agent tools this plugin registered (`bb.agents.registerTool` or a
+   * tool source) in any provider's thread, rather than the tool rows of this
+   * plugin's providers. bb asks it with the tool's own name for each tool row
+   * that came from bb's tools, with the `"bb:"` server prefix some bridges
+   * add removed. Answer true only for this plugin's own tools: when two
+   * plugins claim a tool, the first by plugin id renders it. A claimed row
+   * takes precedence over the provider's `"tool"` renderer.
+   */
+  ownsTool?: (toolName: string) => boolean;
   component: ComponentType<PluginTimelineRendererProps>;
 }
 
@@ -6949,10 +7015,11 @@ export interface PluginSdkApp {
   experimental_useActiveComposer(): PluginComposerApi | null;
   /**
    * The sidebar's live thread view (see {@link PluginSidebarThreadsState}).
-   * Reads the host's own cache and realtime subscriptions, so it costs no
-   * extra request and updates exactly when the built-in sidebar does.
+   * Shares the host's query cache and realtime subscriptions with readers
+   * using the same options.
    *
-   * Active threads are uncapped. Opting into archived threads uses the host
+   * Active threads are uncapped unless experimental_paginateActive is set.
+   * Opting into archived threads uses the host
    * archive query; request more pages through `experimental_archived`.
    * `threads` contains the selected lifecycles across loaded pages. Thread
    * objects keep their identity across updates while the underlying entry is
@@ -6965,7 +7032,18 @@ export interface PluginSdkApp {
    */
   experimental_useSidebarThreads(options?: {
     /** Defaults to active threads only. An empty selection also means active. */
-    experimental_lifecycles: readonly ("active" | "archived")[];
+    experimental_lifecycles?: readonly ("active" | "archived")[];
+    /** Read pinned trees and one page of recent active roots. */
+    experimental_paginateActive?: boolean;
+    /** Unpinned active roots per page (default 50, max 100); only used when paginating. */
+    limit?: number;
+    experimental_enabled?: boolean;
+    /** Read only active threads in one project, optionally related to a thread. */
+    experimental_projectFilter?: {
+      projectId: string | undefined;
+      parentThreadId?: string;
+      sourceThreadId?: string;
+    };
   }): PluginSidebarThreadsState;
   /**
    * Thread actions bound to the host's mutations (see
@@ -7199,7 +7277,9 @@ export interface PluginSdkApp {
    * rollups on collapsed groups. One subscription for the whole list; prefer
    * {@link PluginSdkApp.useSidebarThreadDraft} inside a row.
    */
-  useSidebarThreadDraftIds(): ReadonlySet<string>;
+  useSidebarThreadDraftIds(
+    threads?: readonly Pick<PluginSidebarThread, "id" | "projectId">[],
+  ): ReadonlySet<string>;
   /**
    * The row status another plugin set on this thread (see
    * {@link PluginSidebarThreadRowStatus}), or null. Draw it where bb's row
@@ -7290,6 +7370,18 @@ export interface PluginSdkApp {
    * not a hook. Experimental: see docs/api_to_audit.md.
    */
   experimental_machineIconName(machine: ExperimentalMachineIconInput): string;
+  /**
+   * The entry of `names` that best matches the file at `path`, by the file's
+   * name and ignoring case, or null: an exact name such as `Dockerfile`, else
+   * the `*` pattern (such as `.env.*`) with the most characters besides `*`.
+   * bb routes a file to the file openers whose `experimental_filenames`
+   * contain this entry. A pure function, not a hook. Experimental: see
+   * docs/api_to_audit.md.
+   */
+  experimental_matchFileName(
+    path: string,
+    names: readonly string[],
+  ): string | null;
   /**
    * Every `experimental_threadRowMetadata` contribution for one thread row (see
    * {@link ExperimentalThreadRowMetadataRegistration}), the items bb's sidebar
@@ -7668,6 +7760,14 @@ export interface PluginSdkApp {
     element: Element,
   ): ExperimentalPromptMentionClipboardPill | null;
   experimental_PluginIcon: ComponentType<ExperimentalPluginIconProps>;
+  /**
+   * Wraps a block rendered by a message directive or code fence renderer so
+   * it can grow past the text column, up to 1100px and the room the timeline
+   * leaves. Where bb keeps blocks in the column (user messages, reasoning,
+   * outside message Markdown) it renders the child at column width with
+   * horizontal scroll. Experimental: see docs/api_to_audit.md.
+   */
+  experimental_WideBlock: ComponentType<ExperimentalWideBlockProps>;
   experimental_ThreadTitleText: ComponentType<ExperimentalThreadTitleTextProps>;
   /** @internal Superseded by `useComposer()`; kept for plugins built against older SDKs. */
   useComposerView(): ComposerView;

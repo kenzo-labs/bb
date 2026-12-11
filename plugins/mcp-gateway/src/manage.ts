@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { experimental_normalizeHostPath as normalizeHostPath } from "@get-bb/plugin-sdk";
 import type {
   PluginInteractionCancelReason,
   PluginInteractionDescription,
@@ -11,15 +12,28 @@ import {
   keyPlaceholder,
   secretResponseSchema,
 } from "./cards.js";
-import type { ApprovalPayload, CardRow, SecretPayload } from "./cards.js";
+import type {
+  ApprovalPayload,
+  AudiencePicker,
+  CardRow,
+  ProjectsChoice,
+  SecretPayload,
+  ThreadsChoice,
+} from "./cards.js";
 import {
+  ConnectionError,
   connectionUpdateSchema,
   headersSchema,
+  newCommandConnectionSchema,
   newConnectionSchema,
 } from "./connections.js";
 import type { EraPreference } from "./connections.js";
 import type { FoundServer, ImportService } from "./import/contract.js";
 import { credentialWarnings, digestOf, maskAddress } from "./proposal.js";
+import { launchDigest } from "./stdio/contract.js";
+import { LaunchRefusedError } from "./stdio/launch.js";
+import { commandLine, launchWarnings } from "./stdio/spec.js";
+import type { LaunchSpec } from "./stdio/spec.js";
 import { APPROVAL_RENDERER_ID, SECRET_RENDERER_ID } from "./renderer-ids.js";
 import type { SignInPrompt } from "./sign-in-card.js";
 import type {
@@ -58,12 +72,22 @@ export interface ManageOutcome {
   details?: Record<string, unknown>;
 }
 
+export interface CommandRequest {
+  machine?: string;
+  command: string;
+  args?: string[];
+  cwd?: string | null;
+  env?: string[];
+}
+
 export interface AddRequest {
   name: string;
-  url: string;
+  url?: string;
+  command?: CommandRequest;
   slug?: string;
   secrets?: SecretSpec[];
   home?: "project" | "global";
+  threads?: "every" | "thread";
   enabled?: boolean;
   era?: EraPreference;
   reason?: string | null;
@@ -71,10 +95,13 @@ export interface AddRequest {
 
 export interface ImportRequest {
   from?: string;
+  machine?: string;
+  projectPath?: string;
   names?: string[];
   all?: boolean;
   place?: { hostId: string; projectPath: string | null };
   home?: "project" | "global";
+  threads?: "every" | "thread";
   enabled?: boolean;
   reason?: string | null;
 }
@@ -82,6 +109,7 @@ export interface ImportRequest {
 export interface UpdateRequest {
   connection: string;
   reason?: string | null;
+  command?: CommandRequest;
   name?: string;
   url?: string;
   era?: EraPreference;
@@ -105,7 +133,9 @@ export interface ManageDependencies {
     threadId: string,
   ): Promise<{ hostId: string | null; projectPath: string | null }>;
   imports: ImportService | null;
+  importMachines?: () => Promise<{ machines: { id: string; name: string }[] }>;
   signInPrompt: SignInPrompt | null;
+  machineName?: (hostId: string) => Promise<string | null>;
   approvalTimeoutMs?: number;
   secretTimeoutMs?: number;
 }
@@ -128,6 +158,15 @@ export interface Manage {
     context: ManageContext,
     request: { connection: string; reason?: string | null },
   ): Promise<ManageOutcome>;
+  approveLaunch(
+    context: ManageContext,
+    request: { connection: string; reason?: string | null },
+  ): Promise<ManageOutcome>;
+  askLaunch(input: {
+    threadId: string;
+    connectionId: string;
+    signal: AbortSignal;
+  }): Promise<boolean | "asking">;
 }
 
 interface Snapshot {
@@ -149,6 +188,10 @@ interface ImportEntry {
   path: string;
   transport: string;
   url: string | null;
+  command: string | null;
+  args: string[];
+  cwd: string | null;
+  envNames: string[];
   headerNames: string[];
   needsValues: string[];
 }
@@ -177,6 +220,7 @@ type Proposal =
       secrets: SecretSpec[];
       homeProjectId: string | null;
       enabled: boolean;
+      threadId: string | null;
     }
   | {
       kind: "import";
@@ -186,6 +230,7 @@ type Proposal =
       entries: ImportEntry[];
       homeProjectId: string | null;
       enabled: boolean;
+      threadId: string | null;
     }
   | {
       kind: "update";
@@ -193,7 +238,32 @@ type Proposal =
       connection: Snapshot;
       changes: UpdateChanges;
     }
-  | { kind: "remove"; requestedBy: string; connection: Snapshot };
+  | { kind: "remove"; requestedBy: string; connection: Snapshot }
+  | {
+      kind: "launch";
+      requestedBy: string;
+      connectionId: string;
+      launchDigest: string;
+    }
+  | {
+      kind: "add-command";
+      requestedBy: string;
+      name: string;
+      slug: string | null;
+      spec: LaunchSpec;
+      launchDigest: string;
+      homeProjectId: string | null;
+      enabled: boolean;
+      threadId: string | null;
+    }
+  | {
+      kind: "update-command";
+      requestedBy: string;
+      connection: Snapshot;
+      before: string;
+      spec: LaunchSpec;
+      launchDigest: string;
+    };
 
 interface Card {
   title: string;
@@ -203,7 +273,24 @@ interface Card {
   warnings: string[];
   approveLabel: string;
   destructive: boolean;
+  cardAddress?: string;
 }
+
+interface Reach {
+  homeProjectId: string | null;
+  enabled: boolean;
+  threadId: string | null;
+}
+
+interface Audience<P> {
+  picker: AudiencePicker;
+  initial: P;
+  chosen: Map<string, { label: string; reach: Reach; proposal: P }>;
+}
+
+type Approval =
+  | { ok: true; digest: string }
+  | { ok: false; outcome: ManageOutcome };
 
 interface OpenProposal {
   id: string;
@@ -347,9 +434,36 @@ function toEntry(server: FoundServer): ImportEntry {
     path: server.path,
     transport: server.transport,
     url: server.url,
+    command: server.command,
+    args: [...server.args],
+    cwd: server.cwd,
+    envNames: [...server.envNames].sort(),
     headerNames: [...server.headerNames].sort(),
     needsValues: [...server.needsValues].sort(),
   };
+}
+
+function entryLabel(entry: ImportEntry): string {
+  return entry.command === null
+    ? (entry.url ?? entry.transport)
+    : commandLine({ command: entry.command, args: entry.args });
+}
+
+function sameDefinition(connection: Connection, entry: ImportEntry): boolean {
+  if (entry.command === null || connection.command === null) {
+    return entry.command === null && connection.url === entry.url;
+  }
+  const program = connection.command.command;
+  const named =
+    program === entry.command ||
+    program.split(/[\\/]/u).pop() === entry.command.split(/[\\/]/u).pop();
+  return (
+    named &&
+    JSON.stringify(connection.command.args) === JSON.stringify(entry.args) &&
+    connection.command.cwd === entry.cwd &&
+    JSON.stringify([...connection.command.env].sort()) ===
+      JSON.stringify(entry.envNames)
+  );
 }
 
 function listFound(server: FoundServer): Record<string, unknown> {
@@ -360,6 +474,13 @@ function listFound(server: FoundServer): Record<string, unknown> {
     path: server.path,
     transport: server.transport,
     url: server.url,
+    ...(server.command === null
+      ? {}
+      : {
+          command: commandLine({ command: server.command, args: server.args }),
+          cwd: server.cwd,
+          env: server.envNames,
+        }),
     headerNames: server.headerNames,
     needsValues: server.needsValues,
     importable: server.importable,
@@ -424,15 +545,100 @@ export function createManage(deps: ManageDependencies): Manage {
         };
   };
 
+  const audienceFor = async <P>(
+    context: ManageContext,
+    initial: { projects: ProjectsChoice; threads: ThreadsChoice },
+    build: (reach: Reach) => P,
+  ): Promise<Audience<P>> => {
+    const projectName =
+      (await deps.projectName(context.projectId)) ?? context.projectId;
+    const projects: AudiencePicker["projects"] = [
+      {
+        value: "all",
+        label: "All projects",
+        detail: "Every project, now and later.",
+      },
+      {
+        value: "project",
+        label: `This project (${projectName})`,
+        detail: "Only threads in this project.",
+      },
+    ];
+    const threads: AudiencePicker["threads"] = [
+      {
+        value: "every",
+        label: "Every thread",
+        detail: "Every thread there can use it.",
+      },
+      {
+        value: "thread",
+        label: "This thread only",
+        detail: "Other threads get it only if it is switched on for them.",
+      },
+      ...(initial.threads === "none"
+        ? [
+            {
+              value: "none" as const,
+              label: "Nobody until switched on",
+              detail: "Off until it is switched on for a project or thread.",
+            },
+          ]
+        : []),
+    ];
+    const chosen: Audience<P>["chosen"] = new Map();
+    const choices: AudiencePicker["choices"] = [];
+    let start: P | null = null;
+    for (const where of projects) {
+      for (const who of threads) {
+        const reach: Reach = {
+          homeProjectId: where.value === "all" ? null : context.projectId,
+          enabled: who.value === "every",
+          threadId: who.value === "thread" ? context.threadId : null,
+        };
+        const proposal = build(reach);
+        const digest = digestOf(proposal);
+        chosen.set(digest, {
+          label: `${where.label} · ${who.label}`,
+          reach,
+          proposal,
+        });
+        choices.push({ projects: where.value, threads: who.value, digest });
+        if (where.value === initial.projects && who.value === initial.threads) {
+          start = proposal;
+        }
+      }
+    }
+    if (start === null) throw new Error("the proposed audience is not offered");
+    return { picker: { projects, threads, choices }, initial: start, chosen };
+  };
+
+  const initialAudience = (request: {
+    home?: "project" | "global";
+    threads?: "every" | "thread";
+    enabled?: boolean;
+  }): { projects: ProjectsChoice; threads: ThreadsChoice } => ({
+    projects: request.home === "project" ? "project" : "all",
+    threads:
+      request.threads === "thread"
+        ? "thread"
+        : request.enabled === false
+          ? "none"
+          : "every",
+  });
+
   const approve = async (
     context: ManageContext,
     proposal: OpenProposal,
     card: Card,
     reason: string | null,
-  ): Promise<ManageOutcome | null> => {
+    audience: Audience<unknown> | null = null,
+  ): Promise<Approval> => {
+    const labelOf = (digest: string): string | null =>
+      audience?.chosen.get(digest)?.label ?? null;
     const payload: ApprovalPayload = {
       proposalId: proposal.id,
       digest: proposal.digest,
+      audience: audience?.picker ?? null,
       title: card.title,
       rows: card.rows,
       warnings: card.warnings,
@@ -440,6 +646,9 @@ export function createManage(deps: ManageDependencies): Manage {
       reason: reason === null ? null : clamp(reason, REASON_MAX),
       approveLabel: card.approveLabel,
       destructive: card.destructive,
+      ...(card.cardAddress === undefined
+        ? {}
+        : { cardAddress: card.cardAddress }),
     };
     const result = await ui.requestInput(
       {
@@ -457,45 +666,69 @@ export function createManage(deps: ManageDependencies): Manage {
         describeSubmission: (value): PluginInteractionDescription => {
           const answer = approvalResponseSchema.safeParse(value);
           const approved = answer.success && answer.data.decision === "approve";
+          const audienceLabel =
+            answer.success && answer.data.decision === "approve"
+              ? labelOf(answer.data.digest)
+              : null;
           return {
             title: clamp(
               `${approved ? "Approved" : "Declined"}: ${card.summary}`,
             ),
-            detail: card.transcript.map((line) => `- ${line}`).join("\n"),
+            detail: [
+              ...card.transcript,
+              ...(audienceLabel === null ? [] : [`For: ${audienceLabel}`]),
+            ]
+              .map((line) => `- ${line}`)
+              .join("\n"),
           };
         },
       },
       { signal: proposal.signal },
     );
+    const no = (outcome: ManageOutcome): Approval => ({ ok: false, outcome });
     if (result.outcome === "cancelled") {
       if (proposal.superseded()) {
-        return refused(
-          `A newer request to ${card.summary} replaced this one. Nothing changed from this one.`,
+        return no(
+          refused(
+            `A newer request to ${card.summary} replaced this one. Nothing changed from this one.`,
+          ),
         );
       }
-      return closedMessage(result.reason, card.summary);
+      return no(closedMessage(result.reason, card.summary));
     }
     const answer = approvalResponseSchema.safeParse(result.value);
     if (!answer.success || answer.data.proposalId !== proposal.id) {
-      return refused(
-        `The answer to the request to ${card.summary} did not belong to it. Nothing changed.`,
+      return no(
+        refused(
+          `The answer to the request to ${card.summary} did not belong to it. Nothing changed.`,
+        ),
       );
     }
     if (answer.data.decision === "decline") {
-      return closedMessage("user", card.summary);
+      return no(closedMessage("user", card.summary));
     }
-    if (answer.data.digest !== proposal.digest) {
-      return refused(
-        `The approval to ${card.summary} did not match what was proposed. Nothing changed; ask again.`,
+    const { digest } = answer.data;
+    const matches =
+      audience === null ? digest === proposal.digest : labelOf(digest) !== null;
+    if (!matches) {
+      return no(
+        refused(
+          `The approval to ${card.summary} did not match what was proposed. Nothing changed; ask again.`,
+        ),
       );
     }
-    return null;
+    return { ok: true, digest };
   };
 
   const askSecrets = async (
     context: ManageContext,
     proposal: OpenProposal,
-    input: { connectionName: string; url: string; specs: SecretSpec[] },
+    input: {
+      connectionName: string;
+      description: string;
+      specs: Pick<SecretSpec, "name" | "description">[];
+      digest: string;
+    },
   ): Promise<
     | { ok: true; values: Record<string, string>; hidden: string[] }
     | { ok: false; outcome: ManageOutcome }
@@ -505,12 +738,12 @@ export function createManage(deps: ManageDependencies): Manage {
     const what = `enter ${specs.length === 1 ? "the key" : "the keys"} for ${input.connectionName}`;
     const payload: SecretPayload = {
       proposalId: proposal.id,
-      digest: proposal.digest,
+      digest: input.digest,
       title:
         specs.length === 1 && first !== undefined
           ? first.description
           : `Keys for ${input.connectionName}`,
-      description: `It goes to ${hostOf(input.url)} only; the agent never sees it.`,
+      description: input.description,
       fields: specs.map((spec) => ({
         name: spec.name,
         description: specs.length === 1 ? null : spec.description,
@@ -554,7 +787,7 @@ export function createManage(deps: ManageDependencies): Manage {
     if (
       !answer.success ||
       answer.data.proposalId !== proposal.id ||
-      answer.data.digest !== proposal.digest
+      answer.data.digest !== input.digest
     ) {
       return {
         ok: false,
@@ -640,25 +873,25 @@ export function createManage(deps: ManageDependencies): Manage {
         toolNames = [];
       }
     }
-    const state = current.ok
-      ? "connected"
-      : current.reason === "needs_sign_in"
-        ? "needs_sign_in"
-        : "unreachable";
+    const state = current.ok ? "connected" : current.reason;
     const next = current.ok
       ? `It answers with ${toolNames.length} ${toolNames.length === 1 ? "tool" : "tools"} for this thread; call them with bb_mcp_call_tool.`
-      : current.reason === "needs_sign_in"
-        ? signInAnswer === "declined"
-          ? "It needs a sign-in, which the person declined. They can sign in later under Settings → MCP connections."
-          : "It needs a sign-in. Ask the person to sign in with bb_mcp_sign_in, or under Settings → MCP connections."
-        : `bb could not reach it: ${current.error}`;
+      : current.reason === "needs_approval"
+        ? "Its command waits for the person's approval before bb runs it; bb_mcp_test_connection asks for it."
+        : current.reason === "needs_sign_in"
+          ? signInAnswer === "declined"
+            ? "It needs a sign-in, which the person declined. They can sign in later under Settings → MCP connections."
+            : "It needs a sign-in. Ask the person to sign in with bb_mcp_sign_in, or under Settings → MCP connections."
+          : `bb could not reach it: ${current.error}`;
     return {
       status: "applied",
       message: `${lead} ${next}`,
       details: {
         connection: connection.slug,
         name: connection.name,
-        url: connection.url,
+        ...(connection.command === null
+          ? { url: connection.url }
+          : { command: commandLine(connection.command) }),
         home:
           connection.homeProjectId === null
             ? "every project"
@@ -695,22 +928,497 @@ export function createManage(deps: ManageDependencies): Manage {
     };
   };
 
+  const machineNameOf = async (hostId: string): Promise<string> =>
+    (await deps.machineName?.(hostId)) ?? hostId;
+
+  const resolveMachine = async (
+    context: ManageContext,
+    reference: string | undefined,
+  ): Promise<{ id: string; name: string } | ManageOutcome> => {
+    if (reference === undefined || reference.trim() === "") {
+      const place = await deps.threadPlace(context.threadId);
+      if (place.hostId === null) {
+        return refused(
+          "This thread has no machine. Name the machine the command runs on.",
+        );
+      }
+      return { id: place.hostId, name: await machineNameOf(place.hostId) };
+    }
+    const wanted = reference.trim();
+    const listed = (await deps.importMachines?.())?.machines ?? [];
+    const byId = listed.find((entry) => entry.id === wanted);
+    const named = listed.filter(
+      (entry) => entry.name.toLowerCase() === wanted.toLowerCase(),
+    );
+    if (byId !== undefined) return { id: byId.id, name: byId.name };
+    if (named.length > 1) {
+      return refused(
+        `More than one machine is named "${wanted}": name it by id.`,
+      );
+    }
+    const [match] = named;
+    if (match === undefined) {
+      return refused(
+        `No machine "${wanted}". The machines are: ${listed.map((entry) => entry.name).join(", ") || "none"}.`,
+      );
+    }
+    return { id: match.id, name: match.name };
+  };
+
+  const reviewOf = async (context: ManageContext, command: CommandRequest) => {
+    const machine = await resolveMachine(context, command.machine);
+    if ("status" in machine) return machine;
+    try {
+      const review = await service.reviewCommand({
+        hostId: machine.id,
+        command: command.command,
+        args: command.args ?? [],
+        cwd: command.cwd ?? null,
+        env: command.env ?? [],
+      });
+      return { ...review, machine: machine.name };
+    } catch (error) {
+      if (
+        error instanceof LaunchRefusedError ||
+        error instanceof ConnectionError
+      ) {
+        return refused(error.message);
+      }
+      if (error instanceof z.ZodError) return refused(firstIssue(error));
+      throw error;
+    }
+  };
+
+  const launchRows = (spec: LaunchSpec, machine: string): CardRow[] => [
+    row("Machine", machine, {
+      detail: "It runs there as bb's daemon does, with your permissions.",
+    }),
+    row("Command", commandLine(spec), {
+      mono: true,
+      detail:
+        "Started directly, not through a shell; nothing in it is expanded.",
+    }),
+    row("Working directory", spec.cwd ?? "The home directory", {
+      mono: spec.cwd !== null,
+    }),
+    row(
+      "Environment",
+      spec.env.length === 0 ? "Nothing of yours" : spec.env.join(", "),
+      {
+        mono: spec.env.length > 0,
+        detail:
+          spec.env.length === 0
+            ? null
+            : "Names only. You enter the values; they are never shown.",
+      },
+    ),
+  ];
+
+  const launchTranscript = (spec: LaunchSpec, machine: string): string[] => [
+    `Machine: ${machine}`,
+    `Command: ${commandLine(spec)}`,
+    `Working directory: ${spec.cwd ?? "the home directory"}`,
+    `Environment: ${spec.env.length === 0 ? "none" : spec.env.join(", ")}`,
+  ];
+
+  const launchCaution = (spec: LaunchSpec, machine: string): string[] => [
+    `This runs a program on ${machine}. The approval covers exactly what is shown: any change, or another machine, asks again.`,
+    ...launchWarnings(spec),
+  ];
+
+  const envDescription = (machine: string): string =>
+    `Given to the command on ${machine} as environment variables; the agent never sees them.`;
+
+  const askEnv = async (
+    context: ManageContext,
+    opened: OpenProposal,
+    name: string,
+    machine: string,
+    names: readonly string[],
+    digest: string,
+  ) =>
+    askSecrets(context, opened, {
+      connectionName: name,
+      description: envDescription(machine),
+      specs: names.map((entry) => ({
+        name: entry,
+        description: `${entry} for ${name}`,
+      })),
+      digest,
+    });
+
+  const addCommand = async (
+    context: ManageContext,
+    request: AddRequest & { command: CommandRequest },
+  ): Promise<ManageOutcome> => {
+    const review = await reviewOf(context, request.command);
+    if ("status" in review) return review;
+    const parsed = newCommandConnectionSchema.safeParse({
+      name: request.name,
+      ...(request.slug === undefined ? {} : { slug: request.slug }),
+      command: review.spec,
+    });
+    if (!parsed.success) return refused(firstIssue(parsed.error));
+    if (
+      request.slug !== undefined &&
+      service.list().some((connection) => connection.slug === request.slug)
+    ) {
+      return refused(`The short name "${request.slug}" is taken.`);
+    }
+    const audience = await audienceFor(
+      context,
+      initialAudience(request),
+      (reach) => ({
+        kind: "add-command" as const,
+        requestedBy: requestedBy(context),
+        name: parsed.data.name,
+        slug: request.slug ?? null,
+        spec: review.spec,
+        launchDigest: review.digest,
+        ...reach,
+      }),
+    );
+    const proposal = audience.initial;
+    const card: Card = {
+      title: `Add ${proposal.name} and run it on ${review.machine}?`,
+      summary: `add ${proposal.name} and run it on ${review.machine}`,
+      rows: [
+        ...launchRows(review.spec, review.machine),
+        ...(proposal.slug === null
+          ? []
+          : [
+              row("Short name", proposal.slug, {
+                mono: true,
+                detail: `Its tools are named ${proposal.slug}__<tool>.`,
+              }),
+            ]),
+      ],
+      transcript: launchTranscript(review.spec, review.machine),
+      warnings: launchCaution(review.spec, review.machine),
+      approveLabel: "Approve and run",
+      destructive: false,
+    };
+    const opened = openProposal(
+      context,
+      `add:${proposal.slug ?? proposal.name.toLowerCase()}`,
+      proposal,
+    );
+    try {
+      const approval = await approve(
+        context,
+        opened,
+        card,
+        request.reason ?? null,
+        audience,
+      );
+      if (!approval.ok) return approval.outcome;
+      const chosen = audience.chosen.get(approval.digest);
+      if (chosen === undefined) {
+        return refused(
+          `The approval to ${card.summary} did not match what was proposed. Nothing changed; ask again.`,
+        );
+      }
+      const approved = chosen.proposal;
+      let env: Record<string, string> = {};
+      let hidden: string[] = [];
+      if (approved.spec.env.length > 0) {
+        const entered = await askEnv(
+          context,
+          opened,
+          approved.name,
+          review.machine,
+          approved.spec.env,
+          approval.digest,
+        );
+        if (!entered.ok) return entered.outcome;
+        env = entered.values;
+        hidden = Object.values(entered.values);
+      }
+      const { connection, probe } = await service.addCommand(
+        {
+          name: approved.name,
+          ...(approved.slug === null ? {} : { slug: approved.slug }),
+          command: approved.spec,
+          env,
+          homeProjectId: approved.homeProjectId,
+          enabled: approved.enabled,
+        },
+        {
+          digest: approved.launchDigest,
+          approvedBy: `user:thread:${context.threadId}`,
+        },
+        { createdBy: approved.requestedBy, importedFrom: null },
+      );
+      if (approved.threadId !== null) {
+        service.setAccess(
+          connection.id,
+          { kind: "thread", id: approved.threadId },
+          "on",
+        );
+      }
+      const outcome = await report(
+        context,
+        connection,
+        probe ?? (await service.test(connection.id)),
+        `Added ${connection.name} as ${connection.slug}, run on ${review.machine}. For: ${chosen.label}.`,
+      );
+      return scrubbed(
+        { ...outcome, details: { ...outcome.details, for: chosen.label } },
+        hidden,
+      );
+    } finally {
+      opened.close();
+    }
+  };
+
+  const updateCommand = async (
+    context: ManageContext,
+    request: UpdateRequest & { command: CommandRequest },
+  ): Promise<ManageOutcome> => {
+    const connection = inScope(context, request.connection);
+    if (connection === null) return notFound(request.connection);
+    if (connection.command === null) {
+      return refused(
+        `${connection.name} connects to an address and runs no command.`,
+      );
+    }
+    const others = Object.entries(request).filter(
+      ([key, value]) =>
+        value !== undefined &&
+        !["connection", "reason", "command"].includes(key),
+    );
+    if (others.length > 0) {
+      return refused(
+        "Change the command on its own; make the other changes in a second request.",
+      );
+    }
+    const current = connection.command;
+    const review = await reviewOf(context, {
+      ...request.command,
+      machine: request.command.machine ?? current.hostId,
+    });
+    if ("status" in review) return review;
+    if (review.digest === launchDigest(current)) {
+      return {
+        status: "unchanged",
+        message: `${connection.name} already runs exactly that.`,
+        details: { connection: connection.slug },
+      };
+    }
+    const proposal: Proposal = {
+      kind: "update-command",
+      requestedBy: requestedBy(context),
+      connection: snapshotOf(connection),
+      before: launchDigest(current),
+      spec: review.spec,
+      launchDigest: review.digest,
+    };
+    const card: Card = {
+      title: `Change what ${connection.name} runs?`,
+      summary: `change what ${connection.name} runs`,
+      rows: [
+        ...launchRows(review.spec, review.machine),
+        row("Now", commandLine(current), {
+          mono: true,
+          detail: "What it runs until you approve the change.",
+        }),
+      ],
+      transcript: launchTranscript(review.spec, review.machine),
+      warnings: launchCaution(review.spec, review.machine),
+      approveLabel: "Approve and run",
+      destructive: false,
+    };
+    const opened = openProposal(context, `change:${connection.id}`, proposal);
+    try {
+      const approval = await approve(
+        context,
+        opened,
+        card,
+        request.reason ?? null,
+      );
+      if (!approval.ok) return approval.outcome;
+      const latest = service.get(connection.id);
+      if (
+        latest.command === null ||
+        launchDigest(latest.command) !== proposal.before
+      ) {
+        return refused(
+          `${connection.name} changed while the card was open. Nothing changed; ask again.`,
+        );
+      }
+      const added = review.spec.env.filter(
+        (name) => !current.env.includes(name),
+      );
+      let hidden: string[] = [];
+      if (added.length > 0) {
+        const entered = await askEnv(
+          context,
+          opened,
+          connection.name,
+          review.machine,
+          added,
+          approval.digest,
+        );
+        if (!entered.ok) return entered.outcome;
+        await service.update(connection.id, { command: review.spec });
+        await service.setEnvValues(connection.id, entered.values);
+        hidden = Object.values(entered.values);
+      } else {
+        await service.update(connection.id, { command: review.spec });
+      }
+      const { connection: changed, probe } = await service.approveLaunch(
+        connection.id,
+        review.digest,
+        `user:thread:${context.threadId}`,
+      );
+      return scrubbed(
+        await report(
+          context,
+          changed,
+          probe,
+          `${connection.name} now runs ${commandLine(review.spec)} on ${review.machine}.`,
+        ),
+        hidden,
+      );
+    } finally {
+      opened.close();
+    }
+  };
+
+  const launchAsks = new Map<string, Promise<ManageOutcome>>();
+
+  const approveLaunch = (
+    context: ManageContext,
+    connectionId: string,
+    reason: string | null,
+  ): Promise<ManageOutcome> => {
+    const slot = `${context.threadId}:${connectionId}`;
+    const pending = launchAsks.get(slot);
+    if (pending !== undefined) return pending;
+    const asked = (async (): Promise<ManageOutcome> => {
+      const connection = service.get(connectionId);
+      const spec = connection.command;
+      if (spec === null) {
+        return refused(`${connection.name} runs no command.`);
+      }
+      if (connection.launch?.approved === true) {
+        return {
+          status: "unchanged",
+          message: `${connection.name} is already approved to run.`,
+          details: { connection: connection.slug },
+        };
+      }
+      const digest = launchDigest(spec);
+      const machine = await machineNameOf(spec.hostId);
+      const proposal: Proposal = {
+        kind: "launch",
+        requestedBy: requestedBy(context),
+        connectionId,
+        launchDigest: digest,
+      };
+      const card: Card = {
+        title: `Run ${connection.name} on ${machine}?`,
+        summary: `run ${connection.name} on ${machine}`,
+        rows: launchRows(spec, machine),
+        transcript: launchTranscript(spec, machine),
+        warnings: launchCaution(spec, machine),
+        approveLabel: "Approve and run",
+        destructive: false,
+      };
+      const opened = openProposal(context, `launch:${connectionId}`, proposal);
+      try {
+        const approval = await approve(context, opened, card, reason);
+        if (!approval.ok) return approval.outcome;
+        const latest = service.get(connectionId);
+        if (
+          latest.command === null ||
+          launchDigest(latest.command) !== digest
+        ) {
+          return refused(
+            `${connection.name} changed while the card was open, so bb did not start it. Ask again.`,
+          );
+        }
+        const missing = latest.launch?.missingValues ?? [];
+        let hidden: string[] = [];
+        if (missing.length > 0) {
+          const entered = await askEnv(
+            context,
+            opened,
+            connection.name,
+            machine,
+            missing,
+            approval.digest,
+          );
+          if (!entered.ok) return entered.outcome;
+          await service.setEnvValues(connectionId, entered.values);
+          hidden = Object.values(entered.values);
+        }
+        const { connection: started, probe } = await service.approveLaunch(
+          connectionId,
+          digest,
+          `user:thread:${context.threadId}`,
+        );
+        return scrubbed(
+          await report(
+            context,
+            started,
+            probe,
+            `Approved: ${connection.name} runs on ${machine}.`,
+          ),
+          hidden,
+        );
+      } finally {
+        opened.close();
+      }
+    })();
+    launchAsks.set(slot, asked);
+    void asked
+      .finally(() => {
+        if (launchAsks.get(slot) === asked) launchAsks.delete(slot);
+      })
+      .catch(() => undefined);
+    return asked;
+  };
+
   return {
+    async approveLaunch(context, request) {
+      const connection = inScope(context, request.connection);
+      if (connection === null) return notFound(request.connection);
+      return approveLaunch(context, connection.id, request.reason ?? null);
+    },
+    async askLaunch({ threadId, connectionId, signal }) {
+      if (launchAsks.has(`${threadId}:${connectionId}`)) return "asking";
+      const outcome = await approveLaunch(
+        { threadId, projectId: "", signal, via: "tool" },
+        connectionId,
+        null,
+      );
+      return outcome.status === "applied" || outcome.status === "unchanged";
+    },
     async add(context, request) {
+      if (request.command !== undefined) {
+        if (request.url !== undefined || (request.secrets ?? []).length > 0) {
+          return refused(
+            "A connection either runs a command or connects to an address; give one of them. A command takes environment variables, not headers.",
+          );
+        }
+        return addCommand(context, { ...request, command: request.command });
+      }
+      if (request.url === undefined) {
+        return refused(
+          "Give the server's address, or the command that runs it.",
+        );
+      }
       const secrets = sortedSpecs(request.secrets ?? []);
       const duplicate = duplicateName(secrets.map((spec) => spec.name));
       if (duplicate !== null) {
         return refused(`The header "${duplicate}" is declared twice.`);
       }
-      const homeProjectId =
-        request.home === "global" ? null : context.projectId;
       const parsed = newConnectionSchema.safeParse({
         name: request.name,
         url: request.url,
         ...(request.slug === undefined ? {} : { slug: request.slug }),
         headers: Object.fromEntries(secrets.map((spec) => [spec.name, "x"])),
-        homeProjectId,
-        enabled: request.enabled ?? true,
         era: request.era ?? "auto",
       });
       if (!parsed.success) return refused(firstIssue(parsed.error));
@@ -720,24 +1428,21 @@ export function createManage(deps: ManageDependencies): Manage {
       ) {
         return refused(`The short name "${request.slug}" is taken.`);
       }
-      const proposal: Proposal = {
-        kind: "add",
-        requestedBy: requestedBy(context),
-        name: parsed.data.name,
-        slug: request.slug ?? null,
-        url: parsed.data.url,
-        era: parsed.data.era,
-        secrets,
-        homeProjectId,
-        enabled: parsed.data.enabled,
-      };
-      const reach = await homeLabel(context, homeProjectId);
-      const home = proposal.enabled
-        ? reach
-        : {
-            value: "Nobody until switched on",
-            detail: `${reach.value}: off until it is switched on for a project or thread.`,
-          };
+      const audience = await audienceFor(
+        context,
+        initialAudience(request),
+        (reach) => ({
+          kind: "add" as const,
+          requestedBy: requestedBy(context),
+          name: parsed.data.name,
+          slug: request.slug ?? null,
+          url: parsed.data.url,
+          era: parsed.data.era,
+          secrets,
+          ...reach,
+        }),
+      );
+      const proposal = audience.initial;
       const signIn =
         secrets.length === 0
           ? row("Sign-in", "None, or a sign-in if the server asks for one", {
@@ -757,7 +1462,6 @@ export function createManage(deps: ManageDependencies): Manage {
         summary: `add ${proposal.name}`,
         rows: [
           row("Address", proposal.url, { mono: true }),
-          row("For", home.value, { detail: home.detail }),
           signIn,
           ...(proposal.slug === null
             ? []
@@ -771,12 +1475,12 @@ export function createManage(deps: ManageDependencies): Manage {
         ],
         transcript: [
           `Address: ${maskAddress(proposal.url)}`,
-          `For: ${home.value}`,
           `Sign-in: ${signIn.value}`,
         ],
         warnings: credentialWarnings(proposal.url),
         approveLabel: "Add",
         destructive: false,
+        cardAddress: proposal.url,
       };
       const opened = openProposal(
         context,
@@ -784,20 +1488,29 @@ export function createManage(deps: ManageDependencies): Manage {
         proposal,
       );
       try {
-        const declined = await approve(
+        const approval = await approve(
           context,
           opened,
           card,
           request.reason ?? null,
+          audience,
         );
-        if (declined !== null) return declined;
+        if (!approval.ok) return approval.outcome;
+        const chosen = audience.chosen.get(approval.digest);
+        if (chosen === undefined) {
+          return refused(
+            `The approval to ${card.summary} did not match what was proposed. Nothing changed; ask again.`,
+          );
+        }
+        const approved = chosen.proposal;
         let headers: Record<string, string> = {};
         let hidden: string[] = [];
-        if (proposal.secrets.length > 0) {
+        if (approved.secrets.length > 0) {
           const entered = await askSecrets(context, opened, {
-            connectionName: proposal.name,
-            url: proposal.url,
-            specs: proposal.secrets,
+            connectionName: approved.name,
+            description: `It goes to ${hostOf(approved.url)} only; the agent never sees it.`,
+            specs: approved.secrets,
+            digest: approval.digest,
           });
           if (!entered.ok) return entered.outcome;
           headers = Object.fromEntries(
@@ -810,23 +1523,34 @@ export function createManage(deps: ManageDependencies): Manage {
         }
         const { connection, probe } = await service.add(
           {
-            name: proposal.name,
-            url: proposal.url,
-            ...(proposal.slug === null ? {} : { slug: proposal.slug }),
-            era: proposal.era,
+            name: approved.name,
+            url: approved.url,
+            ...(approved.slug === null ? {} : { slug: approved.slug }),
+            era: approved.era,
             headers,
-            homeProjectId: proposal.homeProjectId,
-            enabled: proposal.enabled,
+            homeProjectId: approved.homeProjectId,
+            enabled: approved.enabled,
           },
-          { createdBy: proposal.requestedBy, importedFrom: null },
+          { createdBy: approved.requestedBy, importedFrom: null },
+        );
+        if (approved.threadId !== null) {
+          service.setAccess(
+            connection.id,
+            { kind: "thread", id: approved.threadId },
+            "on",
+          );
+        }
+        const outcome = await report(
+          context,
+          connection,
+          probe,
+          `Added ${connection.name} as ${connection.slug}. For: ${chosen.label}.`,
         );
         return scrubbed(
-          await report(
-            context,
-            connection,
-            probe,
-            `Added ${connection.name} as ${connection.slug}.`,
-          ),
+          {
+            ...outcome,
+            details: { ...outcome.details, for: chosen.label },
+          },
           hidden,
         );
       } finally {
@@ -839,10 +1563,30 @@ export function createManage(deps: ManageDependencies): Manage {
         return refused("Importing is not available in this version of bb.");
       }
       const imports = deps.imports;
-      const place = request.place ?? (await deps.threadPlace(context.threadId));
+      const threadPlace =
+        request.place ?? (await deps.threadPlace(context.threadId));
+      const available = request.machine ? await deps.importMachines?.() : null;
+      const machine = available?.machines.find(
+        (entry) =>
+          entry.id === request.machine || entry.name === request.machine,
+      );
+      if (request.machine && !machine)
+        return refused(`Unknown machine: ${request.machine}.`);
+      if (
+        request.projectPath &&
+        normalizeHostPath(request.projectPath) === null
+      )
+        return refused(
+          "projectPath must be an absolute path on the selected machine.",
+        );
+      const place = {
+        hostId: machine?.id ?? threadPlace.hostId,
+        projectPath:
+          request.projectPath ?? (machine ? null : threadPlace.projectPath),
+      };
       if (place.hostId === null) {
         return refused(
-          "This thread has no machine to look for MCP servers on.",
+          "This thread has no machine to look for MCP servers on; pass machine (and optionally projectPath).",
         );
       }
       const scanInput = {
@@ -913,22 +1657,19 @@ export function createManage(deps: ManageDependencies): Manage {
       const entries = chosen
         .map(toEntry)
         .sort((a, b) => (a.key < b.key ? -1 : 1));
-      const proposal: Proposal = {
-        kind: "import",
-        requestedBy: requestedBy(context),
-        hostId: place.hostId,
-        projectPath: place.projectPath,
-        entries,
-        homeProjectId: request.home === "global" ? null : context.projectId,
-        enabled: request.enabled ?? true,
-      };
-      const reach = await homeLabel(context, proposal.homeProjectId);
-      const home = proposal.enabled
-        ? reach
-        : {
-            value: "Nobody until switched on",
-            detail: `${reach.value}: off until it is switched on for a project or thread.`,
-          };
+      const hostId = place.hostId;
+      const audience = await audienceFor(
+        context,
+        initialAudience(request),
+        (reach) => ({
+          kind: "import" as const,
+          requestedBy: requestedBy(context),
+          hostId,
+          projectPath: place.projectPath,
+          entries,
+          ...reach,
+        }),
+      );
       const first = entries[0];
       const label =
         entries.length === 1 && first !== undefined
@@ -939,17 +1680,21 @@ export function createManage(deps: ManageDependencies): Manage {
         summary: `import ${label}`,
         rows: [
           ...entries.map((entry) =>
-            row(entry.name, entry.url ?? entry.transport, {
-              mono: entry.url !== null,
+            row(entry.name, entryLabel(entry), {
+              mono: entry.url !== null || entry.command !== null,
               detail: [
                 `From ${entry.agent}, ${entry.path}`,
+                ...(entry.command === null
+                  ? []
+                  : [
+                      `Runs on ${scan.hostName}${entry.cwd === null ? "" : ` in ${entry.cwd}`} only after you approve the command on its first use`,
+                    ]),
                 ...(entry.needsValues.length === 0
                   ? []
                   : [`You enter next: ${entry.needsValues.join(", ")}`]),
               ].join(". "),
             }),
           ),
-          row("For", home.value, { detail: home.detail }),
           row("Machine", scan.hostName, {
             detail:
               scan.projectPath === null
@@ -961,13 +1706,17 @@ export function createManage(deps: ManageDependencies): Manage {
           `Machine: ${scan.hostName}`,
           ...entries.map(
             (entry) =>
-              `${entry.name}: ${entry.url === null ? entry.transport : maskAddress(entry.url)}`,
+              `${entry.name}: ${entry.url === null ? entryLabel(entry) : maskAddress(entry.url)}`,
           ),
-          `For: ${home.value}`,
         ],
         warnings: entries.flatMap((entry) =>
           entry.url === null
-            ? []
+            ? entry.command === null
+              ? []
+              : launchWarnings({
+                  command: entry.command,
+                  args: entry.args,
+                }).map((warning) => `${entry.name}: ${warning}`)
             : credentialWarnings(entry.url).map(
                 (warning) => `${entry.name}: ${warning}`,
               ),
@@ -975,15 +1724,23 @@ export function createManage(deps: ManageDependencies): Manage {
         approveLabel: "Import",
         destructive: false,
       };
-      const opened = openProposal(context, "import", proposal);
+      const opened = openProposal(context, "import", audience.initial);
       try {
-        const declined = await approve(
+        const approval = await approve(
           context,
           opened,
           card,
           request.reason ?? null,
+          audience,
         );
-        if (declined !== null) return declined;
+        if (!approval.ok) return approval.outcome;
+        const chosen = audience.chosen.get(approval.digest);
+        if (chosen === undefined) {
+          return refused(
+            `The approval to ${card.summary} did not match what was proposed. Nothing changed; ask again.`,
+          );
+        }
+        const proposal = chosen.proposal;
         const rescan = await imports.scan(scanInput);
         const now = entries.map((entry) =>
           rescan.found.find((server) => server.key === entry.key),
@@ -1021,7 +1778,7 @@ export function createManage(deps: ManageDependencies): Manage {
         if (
           matched.some(
             ({ added, entry }) =>
-              entry === undefined || added.connection.url !== entry.url,
+              entry === undefined || !sameDefinition(added.connection, entry),
           )
         ) {
           for (const { added } of matched) {
@@ -1031,6 +1788,15 @@ export function createManage(deps: ManageDependencies): Manage {
             "What bb imported did not match what the person approved, so it was removed again. Ask again.",
           );
         }
+        if (proposal.threadId !== null) {
+          for (const { added } of matched) {
+            service.setAccess(
+              added.connection.id,
+              { kind: "thread", id: proposal.threadId },
+              "on",
+            );
+          }
+        }
         const results: Record<string, unknown>[] = [];
         const hidden: string[] = [];
         for (const { added } of matched) {
@@ -1039,19 +1805,25 @@ export function createManage(deps: ManageDependencies): Manage {
           if (added.needsValues.length > 0) {
             const entered = await askSecrets(context, opened, {
               connectionName: connection.name,
-              url: connection.url,
+              description:
+                connection.command === null
+                  ? `It goes to ${hostOf(connection.url)} only; the agent never sees it.`
+                  : envDescription(
+                      await machineNameOf(connection.command.hostId),
+                    ),
               specs: added.needsValues.map((name) => ({
                 kind: "header" as const,
                 name,
                 description: `${name} for ${connection.name}`,
               })),
+              digest: approval.digest,
             });
             if (entered.ok) {
               hidden.push(...entered.hidden);
-              connection = await service.setHeaderValues(
-                connection.id,
-                entered.values,
-              );
+              connection =
+                connection.command === null
+                  ? await service.setHeaderValues(connection.id, entered.values)
+                  : await service.setEnvValues(connection.id, entered.values);
             } else {
               missing = added.needsValues;
             }
@@ -1061,19 +1833,19 @@ export function createManage(deps: ManageDependencies): Manage {
             connection: connection.slug,
             name: connection.name,
             url: connection.url,
-            state: probe.ok
-              ? "connected"
-              : probe.reason === "needs_sign_in"
-                ? "needs_sign_in"
-                : "unreachable",
+            state: probe.ok ? "connected" : probe.reason,
+            ...(connection.command === null
+              ? {}
+              : { command: commandLine(connection.command) }),
             ...(missing.length === 0 ? {} : { missingValues: missing }),
           });
         }
         return scrubbed(
           {
             status: "applied",
-            message: `Imported ${results.length} ${results.length === 1 ? "connection" : "connections"}.`,
+            message: `Imported ${results.length} ${results.length === 1 ? "connection" : "connections"}. For: ${chosen.label}.`,
             details: {
+              for: chosen.label,
               imported: results,
               ...(applied.skipped.length === 0
                 ? {}
@@ -1088,6 +1860,9 @@ export function createManage(deps: ManageDependencies): Manage {
     },
 
     async update(context, request) {
+      if (request.command !== undefined) {
+        return updateCommand(context, { ...request, command: request.command });
+      }
       const connection = inScope(context, request.connection);
       if (connection === null) return notFound(request.connection);
       const id = connection.id;
@@ -1324,13 +2099,14 @@ export function createManage(deps: ManageDependencies): Manage {
       };
       const opened = openProposal(context, `connection:${id}`, proposal);
       try {
-        const declined = await approve(
+        const approval = await approve(
           context,
           opened,
           card,
           request.reason ?? null,
         );
-        if (declined !== null) {
+        if (!approval.ok) {
+          const declined = approval.outcome;
           return narrowed.length === 0
             ? declined
             : {
@@ -1349,8 +2125,9 @@ export function createManage(deps: ManageDependencies): Manage {
         if (changes.secrets !== undefined) {
           const entered = await askSecrets(context, opened, {
             connectionName: after.name,
-            url: changes.url ?? after.url,
+            description: `It goes to ${hostOf(changes.url ?? after.url)} only; the agent never sees it.`,
             specs: changes.secrets,
+            digest: opened.digest,
           });
           if (!entered.ok) return entered.outcome;
           hidden = entered.hidden;
@@ -1452,13 +2229,13 @@ export function createManage(deps: ManageDependencies): Manage {
         proposal,
       );
       try {
-        const declined = await approve(
+        const approval = await approve(
           context,
           opened,
           card,
           request.reason ?? null,
         );
-        if (declined !== null) return declined;
+        if (!approval.ok) return approval.outcome;
         const current = service
           .list()
           .find((candidate) => candidate.id === connection.id);

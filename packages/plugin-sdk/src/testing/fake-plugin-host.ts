@@ -124,6 +124,7 @@ import type {
   PluginUi,
   PluginRpcError,
   ExperimentalPluginRpcCaller,
+  ExperimentalPluginRpcUser,
   ExperimentalPluginRpcHandlerContext,
   StandardSchemaV1,
   JsonValue,
@@ -419,7 +420,9 @@ export interface FakePluginBehaviorDrivers {
    * with the same message/code/issues the frontend client surfaces. The
    * handler sees `options.experimental_caller` as its caller, `{ kind:
    * "client" }` by default; pass `{ kind: "plugin", pluginId }` to act as
-   * another plugin calling through `bb.sdk.plugins.callRpc`. The handler's
+   * another plugin calling through `bb.sdk.plugins.callRpc`. The handler
+   * sees `options.experimental_user`, `{ id: "usr_fake_owner" }` by default,
+   * as the user the call acts for. The handler's
    * `experimental_signal` aborts when `options.signal` aborts or the fake
    * host is disposed.
    */
@@ -428,6 +431,7 @@ export interface FakePluginBehaviorDrivers {
     input?: unknown,
     options?: {
       experimental_caller?: ExperimentalPluginRpcCaller;
+      experimental_user?: ExperimentalPluginRpcUser;
       signal?: AbortSignal;
     },
   ): Promise<unknown>;
@@ -499,7 +503,7 @@ export interface FakePluginBehaviorDrivers {
    * Call a registered agent tool the way a provider tool-call would:
    * arguments go through the tool's parse step (zod-validated for zod
    * registrations; a parse failure throws), then execute. `ctx` fields
-   * default to "thread-test"/"project-test" and a fresh signal.
+   * default to "thread-test"/"project-test"/"call-test" and a fresh signal.
    */
   callAgentTool(
     name: string,
@@ -2063,6 +2067,9 @@ function createFakePluginHostInternal(
           experimental_caller: options.experimental_caller ?? {
             kind: "client",
           },
+          experimental_user: options.experimental_user ?? {
+            id: "usr_fake_owner",
+          },
           experimental_signal:
             options.signal === undefined
               ? hostLifetime.signal
@@ -2363,6 +2370,7 @@ function createFakePluginHostInternal(
       return record.execute(parsed.value, {
         threadId: ctx?.threadId ?? "thread-test",
         projectId: ctx?.projectId ?? "project-test",
+        callId: ctx?.callId ?? "call-test",
         signal: ctx?.signal ?? new AbortController().signal,
       });
     },

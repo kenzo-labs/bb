@@ -62,7 +62,6 @@ import {
   type PluginComposerScope,
   type PluginComposerTextEffect,
   type PluginComposerThreadRowStatus,
-  type PluginFileOpenerRegistration,
   type PluginHomepageSectionRegistration,
   type PluginCommandRegistration,
   type ExperimentalComposerCommandRegistration,
@@ -89,6 +88,7 @@ import {
   type ExperimentalPromptMentionClipboardPill,
   type ExperimentalPromptMentionPresentation,
   type ExperimentalComposerMentionTarget,
+  type ExperimentalWideBlockProps,
   type ExperimentalPluginIconProps,
   type ExperimentalThreadTitleTextProps,
   type PluginNewThreadPanelActionRegistration,
@@ -204,6 +204,7 @@ import { experimental_MESSAGE_ACTION_GROUPS } from "../message-action-groups.js"
 import { experimental_resolveThreadStatus } from "../internal/thread-status.js";
 import { experimental_threadDisplayTitle } from "../thread-display-title.js";
 import { experimental_machineIconName } from "../machine-icon-name.js";
+import { experimental_matchFileName } from "../file-name-match.js";
 import {
   parseMcpElicitation,
   validateMcpFormContent,
@@ -1606,6 +1607,18 @@ function readTestPromptMentionClipboard(
   return pill;
 }
 
+function TestWideBlock({
+  fit,
+  className,
+  children,
+}: ExperimentalWideBlockProps) {
+  return (
+    <div data-wide-block={fit} className={className}>
+      {children}
+    </div>
+  );
+}
+
 function TestPluginIcon({ className }: ExperimentalPluginIconProps) {
   return <span className={className} aria-hidden />;
 }
@@ -1942,6 +1955,19 @@ function testLazy<T extends React.ComponentType<any>>(
   return TestLazy;
 }
 
+function useTestSidebarThreads(
+  options?: Parameters<PluginSdkApp["experimental_useSidebarThreads"]>[0],
+): PluginSidebarThreadsState {
+  const { sidebarThreads } = useSlotEnv("experimental_useSidebarThreads");
+  if (
+    options?.experimental_paginateActive ||
+    !sidebarThreads.experimental_page
+  ) {
+    return sidebarThreads;
+  }
+  return { ...sidebarThreads, experimental_page: undefined };
+}
+
 const testPluginSdkApp = {
   experimental_lazy: testLazy,
   experimental_getApplicationLinkApprovals: async (): Promise<string[]> => [],
@@ -2144,6 +2170,7 @@ const testPluginSdkApp = {
     testPromptMentionClipboardAttributes,
   experimental_readPromptMentionClipboard: readTestPromptMentionClipboard,
   experimental_PluginIcon: TestPluginIcon,
+  experimental_WideBlock: TestWideBlock,
   experimental_ThreadTitleText: TestThreadTitleText,
   experimental_useThreadTitleDisplayText(title: string): string {
     return title;
@@ -2168,9 +2195,7 @@ const testPluginSdkApp = {
   experimental_PanelTabIcon: TestPanelTabIcon,
   experimental_InfoList: TestInfoList,
   experimental_InfoListRow: TestInfoListRow,
-  experimental_useSidebarThreads(): PluginSidebarThreadsState {
-    return useSlotEnv("experimental_useSidebarThreads").sidebarThreads;
-  },
+  experimental_useSidebarThreads: useTestSidebarThreads,
   experimental_useThread(threadId): ExperimentalThreadState {
     return (
       useSlotEnv("experimental_useThread").threadStates.get(threadId) ??
@@ -2382,6 +2407,7 @@ const testPluginSdkApp = {
   experimental_validateMcpFormContent: validateMcpFormContent,
   experimental_threadDisplayTitle,
   experimental_machineIconName,
+  experimental_matchFileName,
   experimental_ThreadRowMetadata: TestThreadRowMetadata,
   useEnvironmentProviders(): PluginEnvironmentProvidersState {
     return useSlotEnv("useEnvironmentProviders").environmentProviders;
@@ -2499,7 +2525,7 @@ export interface CapturedPluginApp {
   threadContextCardSections: import("../internal/plugin-app-registration-collector.js").CollectedThreadContextCardSectionRegistration[];
   threadActions: PluginThreadActionRegistration<unknown>[];
   browserToolbarActions: ExperimentalPluginBrowserToolbarActionRegistration[];
-  fileOpeners: PluginFileOpenerRegistration[];
+  fileOpeners: import("../internal/plugin-app-registration-collector.js").CollectedFileOpenerRegistration[];
   sourceCodeRenderers: PluginSourceCodeRendererRegistration[];
   diffRenderers: PluginDiffRendererRegistration[];
   composers: ExperimentalComposerRegistration[];
@@ -3460,6 +3486,7 @@ export function renderSlot<
     Object.entries(options.sidebarShortcuts ?? {}),
   );
   const sidebarThreads: PluginSidebarThreadsState = {
+    experimental_page: options.sidebarThreads?.experimental_page,
     experimental_archived:
       options.sidebarThreads?.experimental_archived ?? null,
     status: options.sidebarThreads?.status ?? "ready",

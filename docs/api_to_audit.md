@@ -295,6 +295,11 @@ customizations, as before the move; @-mentions of the draft's own
 attachments are the composer's, since it holds the draft, so bb's mention
 search returns none.
 
+Voice hands the recording bar an `ExperimentalVoiceLevels` reader, not the
+microphone `MediaStream`: the iOS app records natively and the page never has
+a stream, so bb's waveform and silence warning read the same levels whichever
+side records.
+
 `apps/app/src/components/promptbox/composer-contract.test.tsx` is the
 contract table: bb's composer and a minimal textarea composer
 (`apps/app/src/test/fixtures/minimal-composer.tsx`, public SDK only) each run
@@ -828,6 +833,25 @@ calling app window or thread, and whether in-process plugins that read other
 plugins' memory make the token a meaningful boundary for third-party plugins.
 bb account relies on it to keep `/api/connect/` requests, credential reads,
 refused-credential reports, and credential adoption to the connect plugin.
+
+## RPC user (`ExperimentalPluginRpcHandlerContext.experimental_user`)
+
+Every `bb.rpc.register` handler receives `experimental_user: { id }`, the bb
+user the call acts for. The server resolves it once per request
+(`getRequestUser` in `apps/server/src/request-context.ts`): a signed-in
+device's credential owner, the creator of a verified agent's thread
+(`BB_THREAD_TOKEN`), and otherwise the owner, which is also who plugin calls
+and bb's own calls (machine revoke, server-move status) act for. Git plugin
+reads during a commit act for the committing request's user. A personal bb
+has a single user, created by migration as the owner.
+
+Docs: `backend-sdk.md`, `backend-events.md`.
+
+Before stabilizing, audit whether the user should carry more than an id (a
+display name, a role) once a second person can sign in, whether a plugin
+calling `bb.sdk` on a user's behalf should be able to pass that user on
+instead of acting for the owner, and whether HTTP routes and agent tools need
+the same identity. No plugin reads it yet.
 
 ## RPC cancellation (`ExperimentalPluginRpcHandlerContext.experimental_signal`)
 
@@ -3749,6 +3773,9 @@ renderers before stabilization.
 Registers `{ kind, component }` to render the expanded body of the plugin's
 own extension rows (`"<pluginId>/<name>"`), of `"tool"` rows from its
 providers, or of a `requestInput` form's history (`"<pluginId>/<rendererId>"`).
+`{ kind: "tool", ownsTool, component }` renders the rows of the plugin's own
+agent tools in any provider's thread (added for MCP Apps, BB-76); the row
+carries `callId`, the same id the tool's `execute` gets as `ctx.callId`.
 The row header stays host-rendered, and a crash falls back to the declarative
 base.
 
@@ -3779,6 +3806,12 @@ Docs: `frontend-renderer-slots.md`, `backend-cli-agents.md` (form rows),
    relies on a web-only upgrade.
 6. **Form rows.** Decide whether form and extension rows need distinct `kind`
    values.
+7. **Agent tool ownership is a claim.** `ownsTool` is answered by the
+   plugin's own frontend code; bb does not check the name against the
+   tools the plugin registered, because tool-source names are per thread and
+   the app has no list of them. A wrong claim only changes which body renders
+   (the first plugin by id wins). Decide whether rows should carry their
+   owning plugin from the server before stabilizing.
 
 ## `experimental_NewThreadComposer` (`@get-bb/plugin-sdk/app`)
 
@@ -4355,6 +4388,36 @@ Docs: `frontend-renderer-slots.md`, `testing.md`.
 5. **Source visibility.** Decide whether BB should offer its own "view
    source" control for claimed fences instead of leaving it to each plugin.
 
+## `experimental_WideBlock` (`@get-bb/plugin-sdk/app`)
+
+Wraps a block so it can grow past the text column of the Markdown it sits
+in, the way bb's wide tables do. It grows up to 1100px and the room its
+nearest horizontally clipped ancestor leaves, centred on the column, or from
+the column's start edge where the surface sets
+`--md-wide-block-start-offset` (nested agent groups). `fit: "fill"` takes the
+full width, for iframes and charts with no natural width;
+`fit: "content"` sizes to the child with the column as its minimum, as a
+table does. Where the surrounding `MarkdownPreview` keeps blocks in the
+column (`wideBlockLayout="contained"`: user messages, reasoning) or outside
+Markdown entirely, the child renders at column width with horizontal scroll.
+The test harness renders a plain `<div data-wide-block>`.
+
+**Core callers.** The runtime member is core's `WideBlock`
+(`apps/app/src/components/ui/wide-block.tsx`), which draws every
+Markdown table (`fit: "content"`). The built-in `inline-vis` plugin wraps its
+HTML frames in it (`fit: "fill"`).
+
+Docs: `frontend-renderer-slots.md`.
+
+**Audit before stabilizing.**
+
+1. **Width cap.** The 1100px cap and the 2rem gutter are core constants.
+   Decide whether a caller should be able to ask for less, or for a fixed
+   width.
+2. **Scope.** It only grows inside a `MarkdownPreview` whose
+   `wideBlockLayout` is `"breakout"`. Decide whether plugin `Markdown`
+   previews and panels need the same behaviour.
+
 ## `experimental_useSidebarThreads` / `experimental_useSidebarThreadActions` (`@get-bb/plugin-sdk/app`)
 
 **Kept experimental (2026-08-22).** The hold was for a consumer, so item 4
@@ -4381,7 +4444,29 @@ doc covers three September 2026 additions:
 - `openNewThread({ hostId })`, unprefixed by request, preselects a machine for
   a new environment. `environmentId` takes priority.
 
+The read hook now also supports `experimental_paginateActive` with a `limit`
+(default 50 unpinned roots), returning continuation controls in
+`experimental_page` when the host experiment is on. It accepts
+`experimental_enabled` to defer loading and `experimental_projectFilter` for
+active reads scoped to a project or a parent/source relationship.
+
 Docs: `frontend-thread-list.md`.
+
+## `PluginSidebarThread.experimental_workEnvironmentIds` (`@get-bb/plugin-sdk/app`)
+
+Since SDK 0.6.255 each sidebar thread carries the environments it works in
+apart from `environment`: the list entry's `workEnvironmentIds` (ready ones
+first, then the newest), the same list `experimental_useThread` reports as
+`workEnvironmentIds`. A thread whose agent runs on the bb server has a null
+`environment` and works only in these, so row metadata keyed by environment
+(GitHub PR Status's badge) reads them for such threads. The list entry keeps
+it current through the `environment-changed` thread notification
+(`apps/server/src/services/threads/thread-work-environment-changes.ts`).
+
+Docs: `frontend-thread-list.md`, `frontend-pull-requests.md`. Before
+stabilization, decide whether the field should drop its prefix together with
+`ExperimentalThread.workEnvironmentIds`, and whether rows need each
+environment's branch and status inline rather than an id to resolve.
 
 **Audit before stabilizing.**
 
@@ -4399,11 +4484,10 @@ Docs: `frontend-thread-list.md`.
 3. **Unread semantics.** `isUnread` is plain read state, so it is true for
    child threads and running threads that `isUnreadDoneThread` excludes by
    design. Confirm that is the more useful primitive for a replaced list.
-4. **Scale.** Confirm one array of every thread is right at ten thousand
-   threads, versus a paged or windowed read. Unchanged threads keep their DTO
-   identity across refetches, but the host does not cap the array and plugin
-   lists are expected to window their rows. Decide whether that expectation
-   should be enforced by the contract before stabilizing.
+4. **Scale.** Benchmark opt-in root paging against full reads on large
+   sidebars before deciding whether to make paging the default. Unchanged
+   threads keep their DTO identity across refetches. Plugin lists should
+   still window their rows as more pages load.
 5. **Draft indicators.** Decided (#4025): `indicator` still never reports
    "draft" or "working-draft". A row composes it with
    `useSidebarThreadDraft(threadId)`, and a collapsed group with
@@ -6073,6 +6157,34 @@ Docs: `frontend-thread-list.md`.
 
 1. **Archived rows.** No plugin passes `archived` yet; confirm the archived
    glyph belongs on this component rather than in the archived list.
+
+## File openers by name (`PluginFileOpenerRegistration.experimental_filenames`, `experimental_matchFileName`) (`@get-bb/plugin-sdk`, `@get-bb/plugin-sdk/app`)
+
+`experimental_filenames` lets a `fileOpener` claim files by whole name
+(`Dockerfile`, `.env`) or by a pattern where `*` stands for any run of
+characters (`.env.*`, `Dockerfile.*`). Names match without regard to case;
+the collector lowercases them and rejects `/`, `\`, `.`, `..` and entries
+with nothing but `*`, so no opener can claim every file. A file whose name
+some opener claims is routed by name only: bb takes the most specific
+matching entry across every opener (an exact name, else the pattern with the
+most characters besides `*`), and that entry's claimants compete under the
+user's `fileOpener.byFilename` pick for it. Otherwise routing falls back to
+`extensions` and `fileOpener.byExtension` as before.
+
+`experimental_matchFileName(path, names)` is that choice as a pure function:
+the best entry of `names` for the file at `path`, or null. It lives in
+`packages/plugin-sdk/src/file-name-match.ts` and is exported from the root
+entry and `./app`.
+
+**Core callers.** It is the only implementation. Core's
+`getFileOpenerClaim` (`apps/app/src/lib/plugin-slot-resolvers.ts`) calls it
+for automatic routing and for both "Open with" menus (timeline file links and
+`ExperimentalFileLinkMenu`). The File Editor plugin calls it to pick a
+language for the names it claims, so its highlighting agrees with routing.
+
+**Audit before stabilizing.** Whether patterns need more than `*` (VS Code
+also has `?` and `{a,b}`), and whether a name claim should hide extension
+claimants from "Open with" rather than list them after it.
 
 ## `experimental_threadDisplayTitle` / `ExperimentalThreadDisplayTitleInput` (`@get-bb/plugin-sdk`, `@get-bb/plugin-sdk/app`)
 

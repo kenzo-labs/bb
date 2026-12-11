@@ -52,6 +52,7 @@ describe("signing in to a server", () => {
       ok: false,
       error: NEEDS_SIGN_IN,
       needsSignIn: true,
+      needsApproval: false,
     });
     expect(await made.echo("hi")).toBe(NEEDS_SIGN_IN);
     expect((await made.gateway.listTools(null)).failed).toEqual([
@@ -113,6 +114,97 @@ describe("signing in to a server", () => {
     ).toHaveLength(1);
   });
 
+  it("registers again once when the authorization server forgot bb's registration", async () => {
+    const made = rig();
+    const registrations = () =>
+      made.auth.requests.filter((r) => r.path === "/register");
+    await made.signIn();
+    const before = made.store.client(made.connection.id, made.auth.issuer);
+    expect(before?.source).toBe("registered");
+
+    made.auth.forgetRegistrations();
+    const url = await made.begin();
+    expect(registrations()).toHaveLength(2);
+    expect(url.searchParams.get("client_id")).not.toBe(
+      before?.client.client_id,
+    );
+    await made.finish(await made.visit(url));
+    await made.gateway.forget(made.connection.id);
+    expect(await made.echo("again")).toBe("echo(modern): again");
+    expect(made.events).toContainEqual(
+      expect.objectContaining({
+        event: "oauth-client-forgotten",
+        detail: expect.objectContaining({ where: "authorize" }),
+      }),
+    );
+
+    made.auth.forgetRegistrations(true);
+    const stuck = await made.begin();
+    expect(registrations()).toHaveLength(3);
+    await expect(made.visit(stuck)).rejects.toThrow(/HTTP 400/u);
+    expect(
+      made.auth.requests.filter((r) => r.path === "/authorize").length,
+    ).toBeLessThanOrEqual(5);
+  });
+
+  it("drops a registration the token endpoint no longer knows, so the next sign-in registers again", async () => {
+    const made = rig();
+    await made.signIn();
+    made.auth.forgetRegistrations();
+    made.auth.expireAccessTokens();
+    expect(await made.echo("x")).toContain("needs you to sign in");
+    expect(made.store.client(made.connection.id, made.auth.issuer)).toBeNull();
+    const registered = made.auth.requests.filter(
+      (r) => r.path === "/register",
+    ).length;
+    await made.signIn();
+    expect(
+      made.auth.requests.filter((r) => r.path === "/register"),
+    ).toHaveLength(registered + 1);
+    expect(
+      made.auth.requests.filter((r) => r.path === "/authorize"),
+    ).toHaveLength(2);
+
+    const answer = await made.visit(await made.begin());
+    made.auth.forgetRegistrations();
+    await expect(made.finish(answer)).rejects.toThrow(
+      "auth.localhost no longer knows bb's registration. bb registers again: start the sign-in again.",
+    );
+    expect(made.store.client(made.connection.id, made.auth.issuer)).toBeNull();
+  });
+
+  it("keeps an OAuth app the person gave bb, even when the server refuses it", async () => {
+    const made = rig({
+      auth: {
+        clients: [
+          {
+            clientId: "person-app",
+            clientSecret: "person-secret-0001",
+            redirectUris: [REDIRECT_URI],
+          },
+        ],
+      },
+    });
+    await made.finish(
+      await made.visit(
+        await made.begin({
+          client: { id: "person-app", secret: "person-secret-0001" },
+        }),
+      ),
+    );
+    made.auth.forgetClient("person-app");
+    made.auth.expireAccessTokens();
+    await made.gateway.forget(made.connection.id);
+    expect(await made.echo("x")).toContain("needs you to sign in");
+    expect(made.auth.tokenRequests("refresh_token")).toHaveLength(1);
+    expect(made.events).not.toContainEqual(
+      expect.objectContaining({ event: "oauth-client-forgotten" }),
+    );
+    expect(
+      made.store.client(made.connection.id, made.auth.issuer)?.source,
+    ).toBe("preregistered");
+  });
+
   it("registers once however many sign-ins are started and abandoned", async () => {
     const made = rig();
     await made.gateway.probe(made.target);
@@ -138,6 +230,32 @@ describe("signing in to a server", () => {
     expect(made.outbound).toContain(`GET ${CLIENT_DOCUMENT_URL}`);
     await made.gateway.forget(made.connection.id);
     expect(await made.echo("doc")).toBe("echo(modern): doc");
+  });
+
+  it("refuses a code that comes back with another issuer's name after a client document sign-in", async () => {
+    const made = rig({
+      auth: {
+        advertise: { clientDocuments: true },
+        issOnRedirect: "http://evil.test",
+      },
+    });
+    const url = await made.begin({ document: true });
+    expect(url.searchParams.get("client_id")).toBe(CLIENT_DOCUMENT_URL);
+    const refused = await failure(made.finish(await made.visit(url)));
+    expect(refused.code).toBe("issuer_mismatch");
+    expect(made.auth.tokenRequests("authorization_code")).toEqual([]);
+  });
+
+  it("still signs in with a client document when an older server sends no issuer and did not promise one", async () => {
+    const made = rig({
+      auth: { advertise: { clientDocuments: true, issParameter: false } },
+    });
+    const url = await made.begin({ document: true });
+    expect(url.searchParams.get("client_id")).toBe(CLIENT_DOCUMENT_URL);
+    const back = await made.visit(url);
+    expect(back.get("iss")).toBeNull();
+    await made.finish(back);
+    expect(made.auth.tokenRequests("authorization_code")).toHaveLength(1);
   });
 
   it("uses the person's own OAuth app first and never takes its secret to another issuer", async () => {

@@ -1042,6 +1042,7 @@ export interface PluginRpc {
    * `{ ok: false, error: { code, message, issues? } }`. Each handler gets
    * the call's context as its second argument; `experimental_caller` names
    * the plugin that called through `bb.sdk.plugins.callRpc`, or `client`,
+   * `experimental_user` is the bb user the call acts for,
    * and `experimental_signal` aborts when the caller stops waiting or this
    * plugin instance is reloaded, disabled or removed.
    */
@@ -1262,6 +1263,12 @@ export interface PluginAgentToolContext {
   threadId: string;
   projectId: string;
   /**
+   * The id of this call's timeline row: the `callId` an
+   * `experimental_timelineRenderer` component receives for that row. Use it
+   * to tie what the plugin keeps about the call to the row that shows it.
+   */
+  callId: string;
+  /**
    * Aborts when the tool-call request is cancelled, the thread is stopped or
    * deleted, or this plugin is disposed. Opening a form with `bb.ui.requestInput`
    * detaches the call from its request: the agent receives a waiting notice,
@@ -1332,6 +1339,16 @@ export interface PluginAgentToolRegistrationBase {
    * BB's standard rendering. See docs/api_to_audit.md.
    */
   presentation?: PluginRowPresentation;
+  /**
+   * Some agents keep only part of a long tool list (Antigravity caps the total
+   * size of its MCP tool definitions). For those, bb lists only a few tools
+   * directly and serves the rest through `bb_search_tools` and
+   * `bb_call_tool`. Set this for a tool the agent must see without searching,
+   * such as a question tool. Keep it small: bb lists marked tools only while
+   * they fit its direct-listing budget, and defers the rest. Other agents list
+   * every tool either way.
+   */
+  experimental_alwaysListed?: boolean;
 }
 
 /** Stable, plain-data context resolved by the server for one agent session. */
@@ -2518,8 +2535,8 @@ export interface BbPluginApi {
    * server binds it before loading plugins, so it is available from the
    * moment factories run there — but isolated harnesses may not, so prefer
    * using it from handlers, services, and timers for portability.
-   * `threads.spawn` and `threads.fork` default `origin` to "plugin" and, for
-   * that origin, `originPluginId` to this plugin's id unless you set them.
+   * `threads.spawn` and `threads.fork` default `origin` to "plugin", and for
+   * that origin `originPluginId` is always this plugin's id.
    * Seeding `pluginMetadata` always attributes the new thread to this plugin,
    * overriding an explicit `origin` or `originPluginId`.
    */

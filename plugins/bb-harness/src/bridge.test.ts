@@ -66,6 +66,7 @@ function startServer(directory: string): Server {
       callTool: () => Promise.reject(new Error("not called here")),
       modelsChanged: () => {},
       readAttachment: () => Promise.reject(new Error("no attachments")),
+      writeAttachment: () => Promise.reject(new Error("no attachments")),
     },
     log,
     presenters: new Map([[waitTool.tool.name, DEFAULT_TOOL_PRESENTER]]),
@@ -319,6 +320,27 @@ describe("one pi-durable harness for the whole server", () => {
       () => boundaries(second, "thr_dropped").length === 1,
     );
     expect(text(second, "thr_dropped")).toBe("echo: still usable");
+  });
+
+  it("stops persisted tool work when a thread is interrupted before replay", async () => {
+    const first = boot();
+    await startThread(first, "thr_stopped");
+    await say(first, "thr_stopped", '/tool wait {"seconds":30}');
+    await until("the tool to run", () => toolRunning(first, "thr_stopped"));
+    seam().crashOnClose = true;
+    await first.bridge.dispose?.();
+    seam().crashOnClose = false;
+
+    const second = boot();
+    await second.bridge.threadStop({
+      threadId: "thr_stopped",
+      providerThreadId: "",
+      intent: "interrupt",
+      activeTurnId: null,
+    });
+    expect(second.leftovers).toContainEqual(
+      expect.objectContaining({ "wait.startedAt": expect.any(Number) }),
+    );
   });
 
   it("with nothing to recover, the empty call still stops leftover work", async () => {

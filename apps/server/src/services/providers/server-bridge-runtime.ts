@@ -13,6 +13,7 @@ import {
   getThreadEventScopeTurnId,
   normalizeProviderThreadNameEvent,
   threadEventSchema,
+  threadSessionOptionSchema,
   type AvailableModel,
   type ClientTurnRequestId,
   type DynamicTool,
@@ -34,6 +35,7 @@ import { createDeltaAssembler } from "@bb/provider-bridge-protocol/assembler";
 import type {
   experimental_PluginServerBridge as PluginServerBridge,
   experimental_PluginServerBridgeAttachmentRequest as PluginServerBridgeAttachmentRequest,
+  experimental_PluginServerBridgeAttachmentWriteRequest as PluginServerBridgeAttachmentWriteRequest,
   experimental_PluginServerBridgeFactory as PluginServerBridgeFactory,
   experimental_PluginServerBridgeInteractionRequest as PluginServerBridgeInteractionRequest,
   experimental_PluginServerBridgeToolCallRequest as PluginServerBridgeToolCallRequest,
@@ -41,7 +43,10 @@ import type {
 import { z } from "zod";
 import { ingestThreadEvents } from "../../internal/events.js";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
-import { readAttachmentRange } from "../projects/attachments.js";
+import {
+  readAttachmentRange,
+  storeThreadAttachment,
+} from "../projects/attachments.js";
 import { listOpenThreadBackgroundTasks } from "../threads/background-task-reconciliation.js";
 import {
   runThreadPluginToolCall,
@@ -81,7 +86,10 @@ export interface ServerBridgeRuntime {
   readonly steerable: boolean;
   dispose(): Promise<void>;
   hasSession(threadId: string): boolean;
-  listModels(): Promise<AvailableModel[] | null>;
+  listModels(): Promise<{
+    models: AvailableModel[];
+    selectedOnlyModels: AvailableModel[];
+  } | null>;
   recoverThreads(threadIds: readonly string[]): Promise<Set<string>>;
   resolveInteraction(args: {
     providerRequestId: string;
@@ -118,6 +126,7 @@ interface PendingInteractionWaiter {
 }
 
 const threadDeltasSchema = z.array(threadDeltaSchema);
+const sessionOptionsSchema = z.array(threadSessionOptionSchema).max(64);
 
 function toBridgeOptions(
   options: RuntimeThreadExecutionOptions,
@@ -431,13 +440,31 @@ export function createServerBridgeRuntime(
     }
   }
 
-  async function readAttachment(request: PluginServerBridgeAttachmentRequest) {
-    const thread = getThread(deps.db, request.threadId);
+  function ownThread(threadId: string) {
+    const thread = getThread(deps.db, threadId);
     if (thread === null || thread.providerId !== providerId) {
       throw new Error(
-        `Thread ${request.threadId} is not a thread of provider "${providerId}"`,
+        `Thread ${threadId} is not a thread of provider "${providerId}"`,
       );
     }
+    return thread;
+  }
+
+  async function writeAttachment(
+    request: PluginServerBridgeAttachmentWriteRequest,
+  ) {
+    const thread = ownThread(request.threadId);
+    return storeThreadAttachment(deps.db, deps.config.dataDir, {
+      projectId: thread.projectId,
+      threadId: thread.id,
+      name: request.name,
+      mimeType: request.mimeType,
+      bytes: request.bytes,
+    });
+  }
+
+  async function readAttachment(request: PluginServerBridgeAttachmentRequest) {
+    const thread = ownThread(request.threadId);
     return readAttachmentRange(
       deps.db,
       deps.config.dataDir,
@@ -471,6 +498,7 @@ export function createServerBridgeRuntime(
     requestInteraction,
     callTool,
     readAttachment,
+    writeAttachment,
     modelsChanged(): void {
       if (!disposed) {
         deps.hub.notifySystem(["provider-registrations-changed"]);
@@ -545,11 +573,27 @@ export function createServerBridgeRuntime(
         return null;
       }
       const listed = await bridge.listModels();
-      const models = projectDeclaredModels(listed.models);
+      const projectList = (entries: typeof listed.models): AvailableModel[] =>
+        projectDeclaredModels(entries).map((model, index) => {
+          const offered = entries[index]?.sessionOptions;
+          if (offered === undefined) {
+            return model;
+          }
+          const parsed = sessionOptionsSchema.safeParse(offered);
+          if (!parsed.success) {
+            args.reportProblem(
+              `dropped the malformed session options of model "${model.id}": ${parsed.error.message}`,
+            );
+            return model;
+          }
+          return { ...model, sessionOptions: parsed.data };
+        });
+      const models = projectList(listed.models);
+      const selectedOnlyModels = projectList(listed.selectedOnlyModels ?? []);
       if (models.length > 0 && !models.some((model) => model.isDefault)) {
         models[0] = { ...models[0]!, isDefault: true };
       }
-      return models;
+      return { models, selectedOnlyModels };
     },
 
     async recoverThreads(threadIds) {
